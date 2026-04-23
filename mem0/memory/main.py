@@ -19,6 +19,8 @@ from mem0.configs.prompts import (
     AGENT_CONTEXT_SUFFIX,
     PROCEDURAL_MEMORY_SYSTEM_PROMPT,
     generate_additive_extraction_prompt,
+    generate_soft_review_prompt,
+    SOFT_MEMORY_REVIEW_PROMPT,
 )
 from mem0.exceptions import ValidationError as Mem0ValidationError
 from mem0.memory.base import MemoryBase
@@ -324,6 +326,22 @@ def _build_session_scope(filters):
     return "&".join(parts)
 
 
+def _parse_memory_response(response: str, error_prefix: str) -> tuple[list[dict], bool]:
+    """Parse an LLM JSON response that contains a ``memory`` array."""
+    try:
+        response = remove_code_blocks(response)
+        if not response or not response.strip():
+            return [], True
+        try:
+            return json.loads(response, strict=False).get("memory", []), True
+        except json.JSONDecodeError:
+            extracted_json = extract_json(response)
+            return json.loads(extracted_json, strict=False).get("memory", []), True
+    except Exception as e:
+        logger.error(f"{error_prefix}: {e}")
+        return [], False
+
+
 setup_config()
 logger = logging.getLogger(__name__)
 
@@ -345,6 +363,7 @@ class Memory(MemoryBase):
         self.collection_name = self.config.vector_store.config.collection_name
         self.api_version = self.config.version
         self.custom_instructions = self.config.custom_instructions
+        self.enable_write_review = self.config.enable_write_review
 
         # Initialize reranker if configured
         self.reranker = None
@@ -409,6 +428,53 @@ class Memory(MemoryBase):
                 self.config.vector_store.provider, entity_config
             )
         return self._entity_store
+
+    def _review_extracted_memories(
+        self,
+        *,
+        extracted_memories,
+        existing_memories,
+        parsed_messages,
+        last_messages,
+        timestamp=None,
+        is_agent_scoped=False,
+    ):
+        """Optionally run a soft review pass over extracted memories."""
+        if not self.enable_write_review or not extracted_memories:
+            return extracted_memories
+
+        system_prompt = SOFT_MEMORY_REVIEW_PROMPT
+        if is_agent_scoped:
+            system_prompt += AGENT_CONTEXT_SUFFIX
+
+        user_prompt = generate_soft_review_prompt(
+            candidate_memories=extracted_memories,
+            existing_memories=existing_memories,
+            new_messages=parsed_messages,
+            last_k_messages=last_messages,
+            timestamp=timestamp,
+            custom_instructions=self.custom_instructions,
+        )
+
+        try:
+            response = self.llm.generate_response(
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+                response_format={"type": "json_object"},
+            )
+        except Exception as e:
+            logger.warning(f"LLM memory review failed: {e}")
+            return extracted_memories
+
+        reviewed_memories, parsed_ok = _parse_memory_response(response, "Error parsing memory review response")
+        if not parsed_ok:
+            logger.warning(
+                "Falling back to original extracted memories because soft review returned invalid JSON"
+            )
+            return extracted_memories
+        return reviewed_memories
 
     def _upsert_entity(self, entity_text, entity_type, memory_id, filters):
         """Upsert an entity into the entity store, linking it to a memory."""
@@ -747,20 +813,14 @@ class Memory(MemoryBase):
             logger.error(f"LLM extraction failed: {e}")
             return []
 
-        # Parse response
-        try:
-            response = remove_code_blocks(response)
-            if not response or not response.strip():
-                extracted_memories = []
-            else:
-                try:
-                    extracted_memories = json.loads(response, strict=False).get("memory", [])
-                except json.JSONDecodeError:
-                    extracted_json = extract_json(response)
-                    extracted_memories = json.loads(extracted_json, strict=False).get("memory", [])
-        except Exception as e:
-            logger.error(f"Error parsing extraction response: {e}")
-            extracted_memories = []
+        extracted_memories, _ = _parse_memory_response(response, "Error parsing extraction response")
+        extracted_memories = self._review_extracted_memories(
+            extracted_memories=extracted_memories,
+            existing_memories=existing_memories,
+            parsed_messages=parsed_messages,
+            last_messages=last_messages,
+            is_agent_scoped=is_agent_scoped,
+        )
 
         if not extracted_memories:
             # Save messages even if nothing extracted
@@ -1801,6 +1861,7 @@ class AsyncMemory(MemoryBase):
         self.collection_name = self.config.vector_store.config.collection_name
         self.api_version = self.config.version
         self.custom_instructions = self.config.custom_instructions
+        self.enable_write_review = self.config.enable_write_review
         self._entity_store = None
 
         # Initialize reranker if configured
@@ -1844,6 +1905,56 @@ class AsyncMemory(MemoryBase):
                 self.config.vector_store.provider, entity_config
             )
         return self._entity_store
+
+    async def _review_extracted_memories(
+        self,
+        *,
+        extracted_memories,
+        existing_memories,
+        parsed_messages,
+        last_messages,
+        timestamp=None,
+        is_agent_scoped=False,
+    ):
+        """Async version of the optional soft review pass."""
+        if not self.enable_write_review or not extracted_memories:
+            return extracted_memories
+
+        system_prompt = SOFT_MEMORY_REVIEW_PROMPT
+        if is_agent_scoped:
+            system_prompt += AGENT_CONTEXT_SUFFIX
+
+        user_prompt = generate_soft_review_prompt(
+            candidate_memories=extracted_memories,
+            existing_memories=existing_memories,
+            new_messages=parsed_messages,
+            last_k_messages=last_messages,
+            timestamp=timestamp,
+            custom_instructions=self.custom_instructions,
+        )
+
+        try:
+            response = await asyncio.to_thread(
+                self.llm.generate_response,
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+                response_format={"type": "json_object"},
+            )
+        except Exception as e:
+            logger.warning(f"LLM memory review failed (async): {e}")
+            return extracted_memories
+
+        reviewed_memories, parsed_ok = _parse_memory_response(
+            response, "Error parsing memory review response (async)"
+        )
+        if not parsed_ok:
+            logger.warning(
+                "Falling back to original extracted memories because soft review returned invalid JSON (async)"
+            )
+            return extracted_memories
+        return reviewed_memories
 
     async def _upsert_entity_async(self, entity_text, entity_type, memory_id, filters):
         """Async variant of `_upsert_entity` — per-entity search-then-update-or-insert."""
@@ -2155,20 +2266,14 @@ class AsyncMemory(MemoryBase):
             logger.error(f"LLM extraction failed (async): {e}")
             return []
 
-        # Parse response
-        try:
-            response = remove_code_blocks(response)
-            if not response or not response.strip():
-                extracted_memories = []
-            else:
-                try:
-                    extracted_memories = json.loads(response, strict=False).get("memory", [])
-                except json.JSONDecodeError:
-                    extracted_json = extract_json(response)
-                    extracted_memories = json.loads(extracted_json, strict=False).get("memory", [])
-        except Exception as e:
-            logger.error(f"Error parsing extraction response (async): {e}")
-            extracted_memories = []
+        extracted_memories, _ = _parse_memory_response(response, "Error parsing extraction response (async)")
+        extracted_memories = await self._review_extracted_memories(
+            extracted_memories=extracted_memories,
+            existing_memories=existing_memories,
+            parsed_messages=parsed_messages,
+            last_messages=last_messages,
+            is_agent_scoped=is_agent_scoped,
+        )
 
         if not extracted_memories:
             await asyncio.to_thread(self.db.save_messages, messages, session_scope)

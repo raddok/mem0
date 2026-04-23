@@ -944,6 +944,21 @@ Return ONLY valid JSON parsable by json.loads(). No text, reasoning, explanation
 """
 
 
+SOFT_MEMORY_REVIEW_PROMPT = """
+You are reviewing candidate long-term memories before they are stored.
+
+This is a SOFT review pass:
+- Keep memories that are explicitly supported by the source messages.
+- Rewrite vague or lossy memories so they become more specific and retrieval-friendly.
+- Remove only memories that are clearly unsupported, malformed, or exact duplicates of another candidate memory.
+- Preserve append-only semantics. Do not delete or rewrite existing memories. If new messages explicitly state a newer conflicting fact, keep the new fact as a separate memory instead of suppressing it.
+- When unsure whether a supported memory is worth keeping, keep it and improve the wording rather than deleting it.
+
+Return valid JSON only with this shape:
+{"memory": [{"id": "0", "text": "reviewed memory", "attributed_to": "user"}]}
+"""
+
+
 AGENT_CONTEXT_SUFFIX = """
 
 ## Entity Context
@@ -1057,6 +1072,34 @@ def generate_additive_extraction_prompt(
             "7. For Japanese: explicitly resolve omitted subjects using conversation context.\n"
             "8. For CJK languages: maintain appropriate formality level from the source text."
         )
+
+    sections.append("# Output:")
+    return "\n\n".join(sections)
+
+
+def generate_soft_review_prompt(
+    candidate_memories=None,
+    existing_memories=None,
+    new_messages=None,
+    *,
+    last_k_messages=None,
+    current_date=None,
+    timestamp=None,
+    custom_instructions=None,
+):
+    """Build the user prompt for the post-extraction soft review pass."""
+    current_date, observation_date = _resolve_dates(current_date, timestamp)
+
+    sections = []
+    sections.append(f"## Last k Messages\n{_format_conversation_history(last_k_messages)}")
+    sections.append(f"## Existing Memories\n{_serialize_memories(existing_memories)}")
+    sections.append(f"## Candidate Memories\n{_serialize_memories(candidate_memories)}")
+    sections.append(f"## Source Messages\n{_format_new_messages(new_messages)}")
+    sections.append(f"## Observation Date\n{observation_date}")
+    sections.append(f"## Current Date\n{current_date}")
+
+    if custom_instructions:
+        sections.append(f"## Custom Instructions\n{custom_instructions}")
 
     sections.append("# Output:")
     return "\n\n".join(sections)

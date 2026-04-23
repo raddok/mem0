@@ -55,6 +55,10 @@ class MemoryConfig(BaseModel):
         description="Custom instructions for fact extraction",
         default=None,
     )
+    enable_write_review: bool = Field(
+        description="Enable a second LLM pass to softly review extracted memories before persistence.",
+        default=False,
+    )
 
 
 class AzureConfig(BaseModel):
